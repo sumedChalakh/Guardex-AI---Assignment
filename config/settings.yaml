@@ -1,0 +1,92 @@
+# Guardex AI - Conveyor Belt Monitoring System Settings
+
+system:
+  project_name: "Guardex AI Conveyor Monitor"
+  log_level: "INFO"
+  device: "auto" # auto | cuda | cpu
+
+detection:
+  model_name: "yolo11n.pt"
+  model_path: "models/yolo11n.pt"
+  confidence_threshold: 0.25
+  iou_threshold: 0.45
+  input_resolution: [640, 640] # [width, height] or single int 640
+  # inference_stride > 1 is disabled so speed history and belt object-exclusion masks never use stale boxes
+  inference_stride: 1
+  # Configurable target classes (COCO names or class IDs; empty list = all classes except excluded)
+  # Industrial conveyors carry boxes, bottles, cups, suitcases, backpacks, books, cell phones, laptops, etc.
+  target_classes: []
+  excluded_classes: ["person"] # Avoid counting operators walking near the belt
+  max_detections: 50
+  half_precision: false # Keep standard FP32 in Ultralytics 8.4+ for fastest fused CUDA inference
+  enable_parcel_fallback: false # Optional fast MOG2 foreground parcel fallback inside belt ROI for unlabeled cartons
+
+tracking:
+  tracker_type: "bytetrack" # bytetrack | custom_iou
+  track_high_thresh: 0.25
+  track_low_thresh: 0.1
+  new_track_thresh: 0.25
+  track_buffer: 30 # Frames to keep lost track alive
+  match_thresh: 0.8
+  min_track_hits: 2
+
+counting:
+  # Normalized coordinates [x1, y1, x2, y2] in [0.0, 1.0]
+  line_normalized: [0.532, 0.2292, 0.5293, 0.7902]
+  direction: "both" # both | positive | negative (relative to line normal)
+  hysteresis_pixels: 12.0 # Deadband around line to prevent oscillation double-counts
+  min_frames_between_crossings: 10
+  require_confirmed_track: true
+
+object_speed:
+  history_window_seconds: 0.75
+  recent_window_seconds: 0.28
+  min_samples: 4
+  min_elapsed_seconds: 0.12
+  smoothing_alpha: 0.35 # EMA smoothing factor (0 < alpha <= 1)
+  stop_speed_threshold_mps: 0.03 # Below this m/s (or px/s equiv) considered stopped
+  stop_consecutive_frames: 4
+  stop_step_px_threshold: 1.6
+  max_gap_seconds: 0.5 # Reset displacement window if track lost longer than this
+  max_plausible_mps: 15.0 # Reject extreme jump outliers
+
+belt_speed:
+  method: "lucas_kanade" # lucas_kanade | farneback | marker
+  # Belt-only ROI in normalized coordinates [x, y, w, h]
+  roi_normalized: [0.10, 0.28, 0.80, 0.46]
+  bbox_exclusion_margin_px: 10
+  # Lucas-Kanade sparse optical flow parameters
+  lk_max_corners: 180
+  lk_quality_level: 0.015
+  lk_min_distance: 10
+  lk_block_size: 15
+  lk_win_size: [21, 21]
+  lk_max_level: 3
+  min_valid_points: 12
+  min_inlier_ratio: 0.45
+  # Farneback dense optical flow parameters
+  fb_pyr_scale: 0.5
+  fb_levels: 3
+  fb_winsize: 15
+  fb_iterations: 3
+  fb_poly_n: 5
+  fb_poly_sigma: 1.2
+  fb_sample_step: 4
+  # Filtering & reliability
+  flow_scale: 0.5 # Downscale belt ROI to 0.5x for fast LK/Farneback; displacement scales back 2x
+  unreliable_reset_seconds: 0.5
+  max_plausible_frame_shift_px: 45.0
+  smoothing_alpha: 0.30
+  stop_threshold_px_per_sec: 4.0
+  min_texture_variance: 18.0 # Below this grayscale variance, surface is too uniform
+  max_flow_residual_px: 3.5 # RANSAC/MAD outlier rejection threshold
+  lighting_change_threshold: 25.0 # Mean intensity delta threshold between frames
+  # Optional belt axis unit vector [dx, dy] (null = full 2D motion magnitude, works at any conveyor angle)
+  belt_axis: null
+
+processing:
+  target_width: 960
+  target_height: 540
+  frame_queue_size: 4
+  fps_window_size: 30
+  draw_overlays: true
