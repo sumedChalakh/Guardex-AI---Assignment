@@ -1,0 +1,24 @@
+# Core Computer Vision & Deep Learning
+# Note: Install PyTorch with CUDA support via setup.bat or:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+torch>=2.4.0
+torchvision>=0.19.0
+ultralytics>=8.3.0
+opencv-python>=4.10.0
+numpy>=1.26.0,<2.3.0
+scipy>=1.13.0
+lap>=0.5.12
+
+# Dashboard & Visualization
+streamlit>=1.38.0
+pandas>=2.2.0
+plotly>=5.24.0
+pillow>=10.4.0
+
+# Configuration & Utilities
+pyyaml>=6.0.1
+python-dotenv>=1.0.1
+psutil>=6.0.0
+
+# Testing
+pytest>=8.3.0
