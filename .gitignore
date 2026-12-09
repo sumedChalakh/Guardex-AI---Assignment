@@ -1,0 +1,44 @@
+# Virtual environments
+.venv/
+venv/
+env/
+.conda/
+
+# Python caches & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Environment & secrets
+.env
+*.local
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Large model weights (downloaded automatically by scripts/download_model.py)
+models/*.pt
+models/*.onnx
+models/*.engine
+*.pt
+
+# Generated media & runtime logs (keep directory placeholders if tracked)
+logs/
+*.log
+outputs/videos/*.mp4
+outputs/videos/*.avi
+data/synthetic/*.mp4
+data/ground_truth/*.json
+!data/samples/.gitkeep
+!models/.gitkeep
