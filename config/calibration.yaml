@@ -1,0 +1,19 @@
+# Guardex AI - Spatial Calibration Configuration
+
+calibration:
+  # Modes: "uncalibrated" | "manual" | "reference"
+  # IMPORTANT: When mode is "uncalibrated", physical m/s and m/min must NOT be fabricated.
+  mode: "manual"
+
+  # Manual mode: direct scale factor (pixels per meter)
+  # Synthetic default: 960x540 perspective-warped view (~278.29 px/m along belt centerline)
+  pixels_per_meter: 278.29
+
+  # Reference mode: two image points [x1, y1], [x2, y2] (in processing frame pixels)
+  # separated by known_distance_meters
+  reference_point_1: [200.0, 270.0]
+  reference_point_2: [478.29, 270.0]
+  known_distance_meters: 1.0
+
+  # Optional perspective metadata (documented for off-angle CCTV views)
+  camera_note: "Default calibration matches 960x540 synthetic conveyor view (278.29 px/m at belt centerline)."
