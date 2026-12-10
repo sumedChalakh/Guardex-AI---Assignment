@@ -146,3 +146,37 @@ def test_foreground_parcel_fallback_detects_unlabeled_box():
     # When an existing YOLO detection overlaps, fallback suppresses duplicate
     suppressed = det.detect_supplemental(fg_frame, existing_detections=found)
     assert suppressed == []
+
+
+def test_deduplicate_detections_and_belt_roi_filtering():
+    from src.detection.detector import deduplicate_detections
+
+    d_main = Detection(bbox=(200, 200, 320, 300), confidence=0.80, class_id=73, class_name="book")
+    d_dup_cls = Detection(bbox=(205, 204, 315, 296), confidence=0.52, class_id=28, class_name="suitcase")
+    d_nested = Detection(bbox=(220, 215, 280, 275), confidence=0.45, class_id=28, class_name="suitcase")
+    d_off_belt = Detection(bbox=(50, 20, 140, 90), confidence=0.75, class_id=59, class_name="bed")
+
+    deduped = deduplicate_detections([d_main, d_dup_cls, d_nested, d_off_belt], iou_threshold=0.55, containment_threshold=0.72)
+    assert len(deduped) == 2
+    assert deduped[0].class_name == "book"
+    assert deduped[1].class_name == "bed"
+
+    class _MixedDetector(_SyntheticMovingBoxDetector):
+        def detect(self, frame_bgr: np.ndarray) -> List[Detection]:
+            return [d_main, d_off_belt]
+
+    settings = load_yaml_config("config/settings.yaml")
+    settings["tracking"]["tracker_type"] = "custom_iou"
+    settings["tracking"]["min_track_hits"] = 1
+    settings["detection"]["filter_to_belt_roi"] = True
+    settings["belt_speed"]["roi_normalized"] = [0.15, 0.30, 0.70, 0.40]  # y: 162..378
+
+    proc = VideoProcessor(
+        settings=settings,
+        calibrator=Calibrator.from_manual(pixels_per_meter=300.0),
+        frame_size=(960, 540),
+        detector=_MixedDetector(),
+    )
+    res = proc.process_frame(np.zeros((540, 960, 3), dtype=np.uint8), frame_index=0, timestamp_sec=0.0)
+    assert len(res.detections) == 1
+    assert res.detections[0].class_name == "book"
