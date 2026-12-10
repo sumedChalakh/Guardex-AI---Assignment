@@ -35,6 +35,7 @@ class BeltSpeedEstimate:
     valid_points: int
     texture_variance: float
     roi_rect: Tuple[int, int, int, int]
+    roi_polygon: Optional[Tuple[Tuple[int, int], ...]] = None
 
 
 class BeltSpeedEstimator:
@@ -49,7 +50,7 @@ class BeltSpeedEstimator:
         smoothing_alpha: float = 0.30,
         stop_threshold_px_per_sec: float = 4.0,
         belt_axis: Optional[Tuple[float, float]] = None,
-        min_texture_variance: float = 18.0,
+        min_texture_variance: float = 10.0,
         max_flow_residual_px: float = 3.5,
         min_valid_points: int = 12,
         min_inlier_ratio: float = 0.45,
@@ -57,10 +58,19 @@ class BeltSpeedEstimator:
         flow_scale: float = 0.5,
         unreliable_reset_seconds: float = 0.5,
         max_plausible_frame_shift_px: float = 45.0,
+        roi_polygon: Optional[Sequence[Tuple[int, int]]] = None,
         lk_params: Optional[dict] = None,
         fb_params: Optional[dict] = None,
     ) -> None:
-        self.roi_rect = self._validate_roi(roi_rect)
+        self.roi_polygon: Optional[Tuple[Tuple[int, int], ...]] = None
+        if roi_polygon is not None and len(roi_polygon) >= 3:
+            pts = tuple((int(round(p[0])), int(round(p[1]))) for p in roi_polygon)
+            arr = np.array(pts, dtype=np.int32)
+            bx, by, bw, bh = cv2.boundingRect(arr)
+            self.roi_rect = self._validate_roi((bx, by, bw, bh))
+            self.roi_polygon = pts
+        else:
+            self.roi_rect = self._validate_roi(roi_rect)
         self.calibrator = calibrator or Calibrator.uncalibrated()
         self.method = method.lower().strip()
         if self.method not in {"lucas_kanade", "farneback", "marker"}:
@@ -125,11 +135,40 @@ class BeltSpeedEstimator:
         )
         return cls(roi_rect=rect, **kwargs)
 
+    @classmethod
+    def from_normalized_polygon(
+        cls,
+        polygon_normalized: Sequence[Sequence[float]],
+        frame_width: int,
+        frame_height: int,
+        **kwargs,
+    ) -> "BeltSpeedEstimator":
+        """Create BeltSpeedEstimator from normalized polygon vertices [(x, y), ...]."""
+        if len(polygon_normalized) < 3:
+            raise ValueError("polygon_normalized must contain at least 3 [x, y] points.")
+        pts = [
+            (int(round(float(p[0]) * frame_width)), int(round(float(p[1]) * frame_height)))
+            for p in polygon_normalized
+        ]
+        bx, by, bw, bh = cv2.boundingRect(np.array(pts, dtype=np.int32))
+        return cls(roi_rect=(bx, by, bw, bh), roi_polygon=pts, **kwargs)
+
     def set_calibrator(self, calibrator: Calibrator) -> None:
         self.calibrator = calibrator
 
-    def update_roi(self, roi_rect: Tuple[int, int, int, int]) -> None:
-        self.roi_rect = self._validate_roi(roi_rect)
+    def update_roi(
+        self,
+        roi_rect: Tuple[int, int, int, int],
+        roi_polygon: Optional[Sequence[Tuple[int, int]]] = None,
+    ) -> None:
+        if roi_polygon is not None and len(roi_polygon) >= 3:
+            pts = tuple((int(round(p[0])), int(round(p[1]))) for p in roi_polygon)
+            bx, by, bw, bh = cv2.boundingRect(np.array(pts, dtype=np.int32))
+            self.roi_rect = self._validate_roi((bx, by, bw, bh))
+            self.roi_polygon = pts
+        else:
+            self.roi_rect = self._validate_roi(roi_rect)
+            self.roi_polygon = None
         self.reset()
 
     def _clip_roi_to_frame(self, frame_shape: Tuple[int, ...]) -> Tuple[int, int, int, int]:
@@ -146,9 +185,14 @@ class BeltSpeedEstimator:
         roi: Tuple[int, int, int, int],
         object_bboxes: Sequence[Sequence[float]],
     ) -> np.ndarray:
-        """Create binary mask inside ROI where 255 = exposed belt surface, 0 = excluded object box."""
+        """Create binary mask inside ROI where 255 = exposed belt surface, 0 = excluded object/outside polygon."""
         rx, ry, rw, rh = roi
-        mask = np.full((rh, rw), 255, dtype=np.uint8)
+        if self.roi_polygon is not None:
+            mask = np.zeros((rh, rw), dtype=np.uint8)
+            shifted_poly = np.array([(px - rx, py - ry) for px, py in self.roi_polygon], dtype=np.int32)
+            cv2.fillPoly(mask, [shifted_poly], 255)
+        else:
+            mask = np.full((rh, rw), 255, dtype=np.uint8)
         margin = self.bbox_exclusion_margin_px
 
         for bbox in object_bboxes:
@@ -224,6 +268,7 @@ class BeltSpeedEstimator:
                 valid_points=0,
                 texture_variance=round(raw_var, 2),
                 roi_rect=roi,
+                roi_polygon=self.roi_polygon,
             )
 
         dt = ts - self._prev_timestamp_sec
@@ -247,6 +292,7 @@ class BeltSpeedEstimator:
                 valid_points=0,
                 texture_variance=0.0,
                 roi_rect=roi,
+                roi_polygon=self.roi_polygon,
             )
 
         flow_res = self._run_flow(
@@ -285,6 +331,7 @@ class BeltSpeedEstimator:
                 valid_points=flow_res.valid_points,
                 texture_variance=round(flow_res.texture_variance, 2),
                 roi_rect=roi,
+                roi_polygon=self.roi_polygon,
             )
 
         inv_scale = 1.0 / applied_scale
@@ -314,6 +361,7 @@ class BeltSpeedEstimator:
                 valid_points=flow_res.valid_points,
                 texture_variance=round(flow_res.texture_variance, 2),
                 roi_rect=roi,
+                roi_polygon=self.roi_polygon,
             )
 
         self._unreliable_elapsed_sec = 0.0
@@ -361,6 +409,7 @@ class BeltSpeedEstimator:
             valid_points=flow_res.valid_points,
             texture_variance=round(flow_res.texture_variance, 2),
             roi_rect=roi,
+            roi_polygon=self.roi_polygon,
         )
 
     def _run_flow(
