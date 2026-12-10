@@ -191,3 +191,44 @@ def test_scene_cut_or_camera_jump_rejected():
     assert res.is_reliable is False
     assert res.speed_mps is None
     assert res.status_reason in {"scene_cut_or_camera_jump", "lighting_shock", "low_inlier_ratio", "insufficient_inliers"}
+
+
+def test_polygon_roi_ignores_stationary_surroundings():
+    cal = Calibrator.from_manual(pixels_per_meter=200.0)
+    rng = np.random.default_rng(55)
+    # Build a frame where ONLY a diagonal belt strip moves while top/bottom rails are stationary high-contrast checkerboard
+    w, h = 420, 260
+    belt_tex = rng.integers(60, 150, size=(h, w, 3), dtype=np.uint8)
+    for _ in range(400):
+        cv2.circle(belt_tex, (int(rng.integers(0, w)), int(rng.integers(0, h))), 2, (235, 235, 235), -1)
+
+    poly = [(20, 70), (400, 110), (400, 200), (20, 150)]
+    belt_mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillPoly(belt_mask, [np.array(poly, dtype=np.int32)], 255)
+
+    # Static background with bright high-contrast grid outside the belt polygon
+    static_bg = np.full((h, w, 3), 40, dtype=np.uint8)
+    for gx in range(0, w, 16):
+        cv2.line(static_bg, (gx, 0), (gx, h), (230, 230, 230), 2)
+    for gy in range(0, h, 16):
+        cv2.line(static_bg, (0, gy), (w, gy), (230, 230, 230), 2)
+
+    est = BeltSpeedEstimator(
+        roi_rect=(0, 0, w, h),
+        roi_polygon=poly,
+        calibrator=cal,
+        method="lucas_kanade",
+        smoothing_alpha=0.5,
+    )
+
+    last = None
+    for i in range(10):
+        mat = np.float32([[1.0, 0.0, -i * 6.0], [0.0, 1.0, 0.0]])  # 6 px/frame = 150 px/s = 0.75 m/s
+        warped_belt = cv2.warpAffine(belt_tex, mat, (w, h), borderMode=cv2.BORDER_WRAP)
+        frame = static_bg.copy()
+        frame[belt_mask > 0] = warped_belt[belt_mask > 0]
+        last = est.update(frame, object_bboxes=[], timestamp_sec=i * 0.04)
+
+    assert last is not None
+    assert last.is_reliable is True
+    assert last.speed_mps == pytest.approx(0.75, abs=0.12)
