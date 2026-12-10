@@ -33,8 +33,10 @@ from src.utils.video_utils import VideoSource
 MAX_HISTORY_ROWS = 400
 MAX_OBJECT_SPEED_ROWS = 800
 MAX_COUNTING_EVENTS = 100
-CHART_REFRESH_INTERVAL_SEC = 0.35
-TABLE_REFRESH_INTERVAL_SEC = 0.15
+PREVIEW_REFRESH_INTERVAL_SEC = 0.065
+KPI_REFRESH_INTERVAL_SEC = 0.20
+TABLE_REFRESH_INTERVAL_SEC = 0.25
+CHART_REFRESH_INTERVAL_SEC = 0.50
 
 st.set_page_config(
     page_title="Guardex AI | Conveyor Belt CV Monitor",
@@ -54,6 +56,72 @@ def get_cached_yolo_model(model_path: str, model_name: str, device: str) -> Tupl
     so independent runs never share mutable state.
     """
     return load_yolo_model(model_path=model_path, model_name=model_name, requested_device=device)
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def load_preview_frame_bgr(video_path: str, target_w: int, target_h: int) -> Any:
+    """Read and resize Frame 0 once for live ROI / counting-line alignment preview."""
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return None
+    ok, frame = cap.read()
+    cap.release()
+    if not ok or frame is None:
+        return None
+    if frame.shape[1] != target_w or frame.shape[0] != target_h:
+        frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_AREA)
+    return frame
+
+
+def render_setup_preview_jpg(
+    frame_bgr: Any,
+    line_norm: List[float],
+    roi_norm: List[float],
+    poly_norm: Any,
+    direction: str,
+) -> Any:
+    """Draw counting line and belt ROI onto Frame 0 so users can align geometry before Start."""
+    import numpy as np
+
+    canvas = frame_bgr.copy()
+    h, w = canvas.shape[:2]
+
+    if poly_norm and len(poly_norm) >= 3:
+        pts = np.array([[int(round(p[0] * w)), int(round(p[1] * h))] for p in poly_norm], dtype=np.int32)
+        overlay = canvas.copy()
+        cv2.fillPoly(overlay, [pts], (0, 200, 140))
+        cv2.addWeighted(overlay, 0.12, canvas, 0.88, 0, canvas)
+        cv2.polylines(canvas, [pts], isClosed=True, color=(0, 220, 150), thickness=2)
+        lbl_pt = (int(pts[0][0]) + 6, max(24, int(pts[0][1]) - 8))
+    else:
+        rx = int(round(roi_norm[0] * w))
+        ry = int(round(roi_norm[1] * h))
+        rw = int(round(roi_norm[2] * w))
+        rh = int(round(roi_norm[3] * h))
+        overlay = canvas.copy()
+        cv2.rectangle(overlay, (rx, ry), (rx + rw, ry + rh), (0, 200, 140), -1)
+        cv2.addWeighted(overlay, 0.12, canvas, 0.88, 0, canvas)
+        cv2.rectangle(canvas, (rx, ry), (rx + rw, ry + rh), (0, 220, 150), 2)
+        lbl_pt = (rx + 6, max(24, ry - 8))
+
+    cv2.putText(canvas, "BELT ROI (ALIGN ON MOVING BELT ONLY)", lbl_pt, cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 230, 160), 2, cv2.LINE_AA)
+
+    p1 = (int(round(line_norm[0] * w)), int(round(line_norm[1] * h)))
+    p2 = (int(round(line_norm[2] * w)), int(round(line_norm[3] * h)))
+    cv2.line(canvas, p1, p2, (0, 235, 255), 3, cv2.LINE_AA)
+    cv2.putText(
+        canvas,
+        f"COUNT LINE ({direction.upper()})",
+        (max(8, (p1[0] + p2[0]) // 2 - 80), max(28, min(p1[1], p2[1]) - 10)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.52,
+        (0, 235, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+    ok_jpg, jpg_buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    return jpg_buf.tobytes() if ok_jpg else None
 
 
 def _init_session_state() -> None:
@@ -145,6 +213,11 @@ with st.sidebar:
     )
     conf_thresh = st.slider("Detection Confidence", 0.10, 0.90, float(settings["detection"]["confidence_threshold"]), 0.05)
     imgsz_choice = st.selectbox("Model Input Resolution", [320, 416, 480, 640], index=3)
+    filter_to_belt = st.checkbox(
+        "Filter Detections to Belt ROI",
+        value=bool(settings["detection"].get("filter_to_belt_roi", True)),
+        help="Ignore background clutter and off-belt objects outside the configured belt ROI.",
+    )
     parcel_fallback = st.checkbox(
         "Generic Parcel Fallback (MOG2 in Belt ROI)",
         value=bool(settings["detection"].get("enable_parcel_fallback", False)),
@@ -169,16 +242,40 @@ with st.sidebar:
         line_y1 = st.slider("Line Start Y", 0.05, 0.95, float(default_line[1]), 0.01)
         line_x2 = st.slider("Line End X", 0.05, 0.95, float(default_line[2]), 0.01)
         line_y2 = st.slider("Line End Y", 0.05, 0.95, float(default_line[3]), 0.01)
-    count_dir = st.selectbox("Crossing Direction", ["both", "positive", "negative"], index=0)
+    count_dir = st.selectbox("Crossing Direction", ["both", "negative", "positive"], index=0)
 
     st.divider()
     st.subheader("Belt ROI & Optical Flow")
     belt_method = st.selectbox("Belt Speed Method", ["lucas_kanade", "farneback", "marker"], index=0)
+    roi_shape = st.radio("Belt ROI Shape", ["Rectangle (Sliders)", "4-Point Polygon (Angled Belt)"], index=0)
     default_roi = settings["belt_speed"]["roi_normalized"]
-    roi_x = st.slider("ROI X", 0.0, 0.8, float(default_roi[0]), 0.02)
-    roi_y = st.slider("ROI Y", 0.0, 0.8, float(default_roi[1]), 0.02)
-    roi_w = st.slider("ROI Width", 0.1, 1.0, float(default_roi[2]), 0.02)
-    roi_h = st.slider("ROI Height", 0.1, 1.0, float(default_roi[3]), 0.02)
+    roi_polygon_norm: Any = None
+    if roi_shape == "Rectangle (Sliders)":
+        roi_x = st.slider("ROI X", 0.0, 0.8, float(default_roi[0]), 0.02)
+        roi_y = st.slider("ROI Y", 0.0, 0.8, float(default_roi[1]), 0.02)
+        roi_w = st.slider("ROI Width", 0.1, 1.0, float(default_roi[2]), 0.02)
+        roi_h = st.slider("ROI Height", 0.1, 1.0, float(default_roi[3]), 0.02)
+    else:
+        roi_x, roi_y, roi_w, roi_h = [float(v) for v in default_roi]
+        poly_preset = st.selectbox(
+            "Polygon Preset",
+            ["Angled Side-View Conveyor", "Perspective Top-Down Belt", "Custom 4 Corners"],
+            index=0,
+        )
+        if poly_preset == "Angled Side-View Conveyor":
+            roi_polygon_norm = [[0.06, 0.23], [0.98, 0.46], [0.98, 0.73], [0.06, 0.37]]
+        elif poly_preset == "Perspective Top-Down Belt":
+            roi_polygon_norm = [[0.10, 0.24], [0.93, 0.22], [0.96, 0.78], [0.06, 0.80]]
+        else:
+            c1x = st.slider("Top-Left X", 0.0, 1.0, 0.06, 0.01)
+            c1y = st.slider("Top-Left Y", 0.0, 1.0, 0.23, 0.01)
+            c2x = st.slider("Top-Right X", 0.0, 1.0, 0.98, 0.01)
+            c2y = st.slider("Top-Right Y", 0.0, 1.0, 0.46, 0.01)
+            c3x = st.slider("Bottom-Right X", 0.0, 1.0, 0.98, 0.01)
+            c3y = st.slider("Bottom-Right Y", 0.0, 1.0, 0.73, 0.01)
+            c4x = st.slider("Bottom-Left X", 0.0, 1.0, 0.06, 0.01)
+            c4y = st.slider("Bottom-Left Y", 0.0, 1.0, 0.37, 0.01)
+            roi_polygon_norm = [[c1x, c1y], [c2x, c2y], [c3x, c3y], [c4x, c4y]]
 
     st.divider()
     st.subheader("Spatial Calibration")
@@ -254,6 +351,7 @@ if st.session_state["running"] and selected_source is not None:
             "confidence_threshold": conf_thresh,
             "input_resolution": [imgsz_choice, imgsz_choice],
             "inference_stride": 1,
+            "filter_to_belt_roi": filter_to_belt,
             "enable_parcel_fallback": parcel_fallback,
         },
         "counting": {
@@ -265,6 +363,7 @@ if st.session_state["running"] and selected_source is not None:
             **settings.get("belt_speed", {}),
             "method": belt_method,
             "roi_normalized": [roi_x, roi_y, roi_w, roi_h],
+            "roi_polygon_normalized": roi_polygon_norm,
         },
     }
 
@@ -285,6 +384,8 @@ if st.session_state["running"] and selected_source is not None:
         excluded_classes=det_cfg.get("excluded_classes", ["person"]),
         max_detections=int(det_cfg.get("max_detections", 50)),
         half_precision=bool(det_cfg.get("half_precision", False)),
+        agnostic_nms_iou=float(det_cfg.get("agnostic_nms_iou", 0.55)),
+        containment_thresh=float(det_cfg.get("containment_thresh", 0.72)),
         model=cached_model,
         device_info=cached_dev_info,
     )
@@ -296,8 +397,12 @@ if st.session_state["running"] and selected_source is not None:
         detector=session_detector,
     )
 
+    last_preview_refresh = 0.0
+    last_kpi_refresh = 0.0
     last_chart_refresh = 0.0
     last_table_refresh = 0.0
+    last_res = None
+    last_jpg_bytes = None
 
     with VideoSource(selected_source, target_size=(target_w, target_h), use_threading=True) as source:
         if not source.is_opened:
@@ -313,10 +418,7 @@ if st.session_state["running"] and selected_source is not None:
                     break
 
                 res = processor.process_frame(pkt.frame, pkt.frame_index, pkt.timestamp_sec)
-                ok_jpg, jpg_buf = cv2.imencode(".jpg", res.annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
-                jpg_bytes = jpg_buf.tobytes() if ok_jpg else None
-                if jpg_bytes is not None:
-                    st.session_state["last_frame_jpg"] = jpg_bytes
+                last_res = res
 
                 snapshot = {
                     "total_passed": res.total_passed,
@@ -378,11 +480,19 @@ if st.session_state["running"] and selected_source is not None:
                 if len(evt_buf) > MAX_COUNTING_EVENTS:
                     del evt_buf[: len(evt_buf) - MAX_COUNTING_EVENTS]
 
-                render_top_metrics(kpi_placeholders, snapshot)
-                if jpg_bytes is not None:
-                    frame_placeholder.image(jpg_bytes, width="stretch")
-
                 now = time.perf_counter()
+                if (now - last_kpi_refresh) >= KPI_REFRESH_INTERVAL_SEC or res.new_counting_events:
+                    last_kpi_refresh = now
+                    render_top_metrics(kpi_placeholders, snapshot)
+
+                if (now - last_preview_refresh) >= PREVIEW_REFRESH_INTERVAL_SEC or res.new_counting_events:
+                    last_preview_refresh = now
+                    ok_jpg, jpg_buf = cv2.imencode(".jpg", res.annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                    if ok_jpg:
+                        last_jpg_bytes = jpg_buf.tobytes()
+                        st.session_state["last_frame_jpg"] = last_jpg_bytes
+                        frame_placeholder.image(last_jpg_bytes, width="stretch")
+
                 if (now - last_table_refresh) >= TABLE_REFRESH_INTERVAL_SEC or res.new_counting_events:
                     last_table_refresh = now
                     track_rows: List[Dict[str, Any]] = []
@@ -407,16 +517,54 @@ if st.session_state["running"] and selected_source is not None:
                     last_chart_refresh = now
                     _render_analytics_views(is_calibrated=active_calibrator.is_calibrated)
 
+            # Flush final frame and KPIs cleanly at stream end
+            if last_res is not None:
+                render_top_metrics(kpi_placeholders, st.session_state["last_snapshot"])
+                ok_jpg, jpg_buf = cv2.imencode(".jpg", last_res.annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                if ok_jpg:
+                    last_jpg_bytes = jpg_buf.tobytes()
+                    st.session_state["last_frame_jpg"] = last_jpg_bytes
+                    frame_placeholder.image(last_jpg_bytes, width="stretch")
             status_box.success(st.session_state["status_message"])
             _render_analytics_views(is_calibrated=active_calibrator.is_calibrated)
 else:
-    status_box.info(st.session_state["status_message"])
+    if source_mode in {"Upload Video", "Local File Path"} and cal_mode == "manual" and abs(ppm_val - 278.29) < 0.5:
+        status_box.warning(
+            f"{st.session_state['status_message']} | Note: Using default synthetic scale (278.29 px/m). "
+            "Switch Calibration Mode to 'reference' or 'uncalibrated' for custom camera footage."
+        )
+    else:
+        status_box.info(st.session_state["status_message"])
+
     if st.session_state["last_snapshot"]:
         render_top_metrics(kpi_placeholders, st.session_state["last_snapshot"])
     else:
         render_top_metrics(kpi_placeholders, {"is_calibrated": active_calibrator.is_calibrated})
 
-    if st.session_state["last_frame_jpg"] is not None:
+    show_setup_preview = (
+        isinstance(selected_source, str)
+        and Path(selected_source).exists()
+        and (st.session_state["last_frame_jpg"] is None or not st.session_state["last_snapshot"])
+    )
+    if show_setup_preview:
+        prev_w = int(settings["processing"]["target_width"])
+        prev_h = int(settings["processing"]["target_height"])
+        f0 = load_preview_frame_bgr(str(selected_source), prev_w, prev_h)
+        if f0 is not None:
+            setup_jpg = render_setup_preview_jpg(
+                f0,
+                [line_x1, line_y1, line_x2, line_y2],
+                [roi_x, roi_y, roi_w, roi_h],
+                roi_polygon_norm,
+                count_dir,
+            )
+            if setup_jpg is not None:
+                frame_placeholder.image(setup_jpg, width="stretch")
+            else:
+                frame_placeholder.info("Live processed video feed will appear here when Start is pressed.")
+        else:
+            frame_placeholder.info("Live processed video feed will appear here when Start is pressed.")
+    elif st.session_state["last_frame_jpg"] is not None:
         frame_placeholder.image(st.session_state["last_frame_jpg"], width="stretch")
     else:
         frame_placeholder.info("Live processed video feed will appear here when Start is pressed.")
