@@ -33,6 +33,44 @@ class Detection:
         return max(0.0, self.bbox[3] - self.bbox[1])
 
 
+def deduplicate_detections(
+    detections: Sequence[Detection],
+    iou_threshold: float = 0.55,
+    containment_threshold: float = 0.72,
+) -> List[Detection]:
+    """Suppress duplicate or nested detections across different COCO classes on the same object."""
+    if len(detections) <= 1:
+        return list(detections)
+
+    ordered = sorted(detections, key=lambda d: d.confidence, reverse=True)
+    kept: List[Detection] = []
+
+    for cand in ordered:
+        ax1, ay1, ax2, ay2 = cand.bbox
+        area_a = max(1e-6, (ax2 - ax1) * (ay2 - ay1))
+        duplicate = False
+        for ref in kept:
+            bx1, by1, bx2, by2 = ref.bbox
+            ix1 = max(ax1, bx1)
+            iy1 = max(ay1, by1)
+            ix2 = min(ax2, bx2)
+            iy2 = min(ay2, by2)
+            iw = max(0.0, ix2 - ix1)
+            ih = max(0.0, iy2 - iy1)
+            inter = iw * ih
+            if inter <= 0.0:
+                continue
+            area_b = max(1e-6, (bx2 - bx1) * (by2 - by1))
+            iou = inter / (area_a + area_b - inter)
+            containment = inter / min(area_a, area_b)
+            if iou >= iou_threshold or containment >= containment_threshold:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(cand)
+    return kept
+
+
 class ObjectDetector:
     """Configurable YOLO-based detector for conveyor belt objects."""
 
@@ -48,6 +86,8 @@ class ObjectDetector:
         excluded_classes: Optional[Sequence[Union[str, int]]] = ("person",),
         max_detections: int = 50,
         half_precision: bool = True,
+        agnostic_nms_iou: float = 0.55,
+        containment_thresh: float = 0.72,
         model: Optional[Any] = None,
         device_info: Optional[DeviceInfo] = None,
     ) -> None:
@@ -73,6 +113,8 @@ class ObjectDetector:
         self.input_resolution = self._normalize_imgsz(input_resolution)
         self.max_detections = int(max_detections)
         self.half_precision = bool(half_precision and self.device_info.half_supported)
+        self.agnostic_nms_iou = float(agnostic_nms_iou)
+        self.containment_thresh = float(containment_thresh)
 
         self.class_names: Dict[int, str] = get_class_names(self.model)
         self._name_to_id: Dict[str, int] = {v.lower(): k for k, v in self.class_names.items()}
@@ -191,4 +233,8 @@ class ObjectDetector:
                 )
             )
 
-        return detections
+        return deduplicate_detections(
+            detections,
+            iou_threshold=self.agnostic_nms_iou,
+            containment_threshold=self.containment_thresh,
+        )
