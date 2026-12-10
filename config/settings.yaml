@@ -19,6 +19,10 @@ detection:
   excluded_classes: ["person"] # Avoid counting operators walking near the belt
   max_detections: 50
   half_precision: false # Keep standard FP32 in Ultralytics 8.4+ for fastest fused CUDA inference
+  agnostic_nms_iou: 0.55
+  containment_thresh: 0.72
+  filter_to_belt_roi: true
+  belt_roi_filter_margin_px: 18
   enable_parcel_fallback: false # Optional fast MOG2 foreground parcel fallback inside belt ROI for unlabeled cartons
 
 tracking:
@@ -26,9 +30,9 @@ tracking:
   track_high_thresh: 0.25
   track_low_thresh: 0.1
   new_track_thresh: 0.25
-  track_buffer: 30 # Frames to keep lost track alive
+  track_buffer: 45 # Frames to keep lost track alive
   match_thresh: 0.8
-  min_track_hits: 2
+  min_track_hits: 3
 
 counting:
   # Normalized coordinates [x1, y1, x2, y2] in [0.0, 1.0]
@@ -54,10 +58,12 @@ belt_speed:
   method: "lucas_kanade" # lucas_kanade | farneback | marker
   # Belt-only ROI in normalized coordinates [x, y, w, h]
   roi_normalized: [0.10, 0.28, 0.80, 0.46]
+  # Optional 4-point polygon [[x1,y1], [x2,y2], [x3,y3], [x4,y4]] in [0,1] for angled conveyors (null = use rectangle)
+  roi_polygon_normalized: null
   bbox_exclusion_margin_px: 10
   # Lucas-Kanade sparse optical flow parameters
   lk_max_corners: 180
-  lk_quality_level: 0.015
+  lk_quality_level: 0.008
   lk_min_distance: 10
   lk_block_size: 15
   lk_win_size: [21, 21]
@@ -78,7 +84,7 @@ belt_speed:
   max_plausible_frame_shift_px: 45.0
   smoothing_alpha: 0.30
   stop_threshold_px_per_sec: 4.0
-  min_texture_variance: 18.0 # Below this grayscale variance, surface is too uniform
+  min_texture_variance: 10.0 # Below this grayscale variance, surface is too uniform
   max_flow_residual_px: 3.5 # RANSAC/MAD outlier rejection threshold
   lighting_change_threshold: 25.0 # Mean intensity delta threshold between frames
   # Optional belt axis unit vector [dx, dy] (null = full 2D motion magnitude, works at any conveyor angle)
