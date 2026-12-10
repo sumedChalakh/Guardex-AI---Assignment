@@ -84,7 +84,12 @@ class VideoProcessor:
                 excluded_classes=det_cfg.get("excluded_classes", ["person"]),
                 max_detections=int(det_cfg.get("max_detections", 50)),
                 half_precision=bool(det_cfg.get("half_precision", True)),
+                agnostic_nms_iou=float(det_cfg.get("agnostic_nms_iou", 0.55)),
+                containment_thresh=float(det_cfg.get("containment_thresh", 0.72)),
             )
+
+        self.filter_to_belt_roi = bool(det_cfg.get("filter_to_belt_roi", True))
+        self.belt_roi_filter_margin_px = float(det_cfg.get("belt_roi_filter_margin_px", 22.0))
 
         requested_stride = int(det_cfg.get("inference_stride", 1))
         if requested_stride != 1:
@@ -134,8 +139,7 @@ class VideoProcessor:
 
         belt_axis_raw = belt_cfg.get("belt_axis", None)
         belt_axis = (float(belt_axis_raw[0]), float(belt_axis_raw[1])) if belt_axis_raw else None
-        self.belt_speed_estimator = BeltSpeedEstimator.from_normalized_roi(
-            roi_normalized=belt_cfg.get("roi_normalized", [0.10, 0.24, 0.80, 0.52]),
+        belt_common_kwargs = dict(
             frame_width=self.frame_width,
             frame_height=self.frame_height,
             calibrator=self.calibrator,
@@ -144,7 +148,7 @@ class VideoProcessor:
             smoothing_alpha=float(belt_cfg.get("smoothing_alpha", 0.30)),
             stop_threshold_px_per_sec=float(belt_cfg.get("stop_threshold_px_per_sec", 4.0)),
             belt_axis=belt_axis,
-            min_texture_variance=float(belt_cfg.get("min_texture_variance", 18.0)),
+            min_texture_variance=float(belt_cfg.get("min_texture_variance", 10.0)),
             max_flow_residual_px=float(belt_cfg.get("max_flow_residual_px", 3.5)),
             min_valid_points=int(belt_cfg.get("min_valid_points", 12)),
             min_inlier_ratio=float(belt_cfg.get("min_inlier_ratio", 0.45)),
@@ -154,7 +158,7 @@ class VideoProcessor:
             max_plausible_frame_shift_px=float(belt_cfg.get("max_plausible_frame_shift_px", 45.0)),
             lk_params={
                 "max_corners": belt_cfg.get("lk_max_corners", 180),
-                "quality_level": belt_cfg.get("lk_quality_level", 0.015),
+                "quality_level": belt_cfg.get("lk_quality_level", 0.008),
                 "min_distance": belt_cfg.get("lk_min_distance", 10),
                 "block_size": belt_cfg.get("lk_block_size", 15),
                 "win_size": belt_cfg.get("lk_win_size", [21, 21]),
@@ -170,6 +174,17 @@ class VideoProcessor:
                 "sample_step": belt_cfg.get("fb_sample_step", 4),
             },
         )
+        poly_norm = belt_cfg.get("roi_polygon_normalized")
+        if poly_norm and len(poly_norm) >= 3:
+            self.belt_speed_estimator = BeltSpeedEstimator.from_normalized_polygon(
+                polygon_normalized=poly_norm,
+                **belt_common_kwargs,
+            )
+        else:
+            self.belt_speed_estimator = BeltSpeedEstimator.from_normalized_roi(
+                roi_normalized=belt_cfg.get("roi_normalized", [0.10, 0.24, 0.80, 0.52]),
+                **belt_common_kwargs,
+            )
 
         self.enable_parcel_fallback = bool(det_cfg.get("enable_parcel_fallback", False))
         self.parcel_detector: Optional[ForegroundParcelDetector] = (
@@ -244,6 +259,28 @@ class VideoProcessor:
         self._last_inference_ms = 0.0
         self._total_detected_instances = 0
 
+    def _filter_detections_to_belt(self, detections: Sequence[Detection]) -> List[Detection]:
+        """Keep only detections whose centers lie within the configured conveyor belt ROI."""
+        if not self.filter_to_belt_roi or not detections:
+            return list(detections)
+
+        m = self.belt_roi_filter_margin_px
+        poly = self.belt_speed_estimator.roi_polygon
+        if poly is not None:
+            poly_arr = np.array(poly, dtype=np.int32)
+            return [
+                d
+                for d in detections
+                if cv2.pointPolygonTest(poly_arr, (float(d.center[0]), float(d.center[1])), True) >= -m
+            ]
+
+        rx, ry, rw, rh = self.belt_speed_estimator.roi_rect
+        return [
+            d
+            for d in detections
+            if (rx - m) <= d.center[0] <= (rx + rw + m) and (ry - m) <= d.center[1] <= (ry + rh + m)
+        ]
+
     def process_frame(
         self,
         frame_bgr: np.ndarray,
@@ -262,6 +299,7 @@ class VideoProcessor:
 
         t_inf_start = time.perf_counter()
         detections = self.detector.detect(frame)
+        detections = self._filter_detections_to_belt(detections)
         if self.parcel_detector is not None:
             detections = list(detections) + self.parcel_detector.detect_supplemental(frame, detections)
         self._last_inference_ms = (time.perf_counter() - t_inf_start) * 1000.0
@@ -350,7 +388,7 @@ class VideoProcessor:
         canvas = frame.copy()
         h, w = canvas.shape[:2]
 
-        # 1. Belt ROI overlay
+        # 1. Belt ROI overlay (supports polygon or rectangle)
         rx, ry, rw, rh = belt_speed.roi_rect
         if belt_speed.is_reliable:
             roi_color = (0, 200, 140) if not belt_speed.is_stopped else (0, 165, 255)
@@ -358,9 +396,19 @@ class VideoProcessor:
             roi_color = (0, 80, 230)
 
         overlay = canvas.copy()
-        cv2.rectangle(overlay, (rx, ry), (rx + rw, ry + rh), roi_color, -1)
-        cv2.addWeighted(overlay, 0.08, canvas, 0.92, 0, canvas)
-        cv2.rectangle(canvas, (rx, ry), (rx + rw, ry + rh), roi_color, 2)
+        if belt_speed.roi_polygon is not None and len(belt_speed.roi_polygon) >= 3:
+            poly_arr = np.array(belt_speed.roi_polygon, dtype=np.int32)
+            cv2.fillPoly(overlay, [poly_arr], roi_color)
+            cv2.addWeighted(overlay, 0.08, canvas, 0.92, 0, canvas)
+            cv2.polylines(canvas, [poly_arr], isClosed=True, color=roi_color, thickness=2)
+            lbl_x = int(belt_speed.roi_polygon[0][0]) + 6
+            lbl_y = max(46, int(belt_speed.roi_polygon[0][1]) - 8)
+        else:
+            cv2.rectangle(overlay, (rx, ry), (rx + rw, ry + rh), roi_color, -1)
+            cv2.addWeighted(overlay, 0.08, canvas, 0.92, 0, canvas)
+            cv2.rectangle(canvas, (rx, ry), (rx + rw, ry + rh), roi_color, 2)
+            lbl_x = rx + 6
+            lbl_y = max(46, ry - 8)
 
         if belt_speed.is_reliable:
             if belt_speed.is_stopped:
@@ -378,7 +426,7 @@ class VideoProcessor:
         cv2.putText(
             canvas,
             roi_txt,
-            (rx + 6, max(20, ry - 8)),
+            (lbl_x, lbl_y),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.50,
             roi_color,
